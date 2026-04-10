@@ -1,0 +1,195 @@
+---
+title: "Midterm"
+author: "Sindre Veum"
+date: "2026-04-10"
+output: pdf_document
+---
+
+# Setup
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+
+library(xts)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+library(zoo)
+source("midterm_helpers.R")
+```
+
+```{r}
+df = read.csv("data/Industry10PortfoliosDaily.csv")
+df$date = as.Date(as.character(df$date), format = "%Y%m%d")
+R_xts = xts(df %>% select(-date), order.by = df$date)
+
+summary(R_xts)
+```
+# Task 1
+
+## Compute rolling correlation
+```{r}
+rho_1y <- rollapply(
+  R_xts[, c("Enrgy", "HiTec")],
+  width = 252,
+  by.column = FALSE,
+  align = "right",
+  FUN = function(x) {
+    sum(x[,1] * x[,2]) / (sqrt(sum(x[,1]^2)) * sqrt(sum(x[,2]^2)))
+  }
+)
+
+rho_5y <- rollapply(
+  R_xts[, c("Enrgy", "HiTec")],
+  width = 252*5,
+  by.column = FALSE,
+  align = "right",
+  FUN = function(x) {
+    sum(x[,1] * x[,2]) / (sqrt(sum(x[,1]^2)) * sqrt(sum(x[,2]^2)))
+  }
+)
+
+# TODO: add date validation
+```
+
+## Plot Correlation
+```{r, warning=FALSE}
+rho_1y_df <- data.frame(Date = index(rho_1y), rho = coredata(rho_1y))
+rho_5y_df <- data.frame(Date = index(rho_5y), rho = coredata(rho_5y))
+
+rho_1y_df$window <- "1Y"
+rho_5y_df$window <- "5Y"
+
+rho_df <- rbind(rho_1y_df, rho_5y_df)
+
+ggplot(rho_df, aes(Date, rho, colour = window)) +
+  geom_line(linewidth = 0.5) +
+  geom_hline(yintercept = 0, colour = "black", linewidth = 0.8) +
+  labs(title = "corr(Energy, HiTec)") +
+  theme_bw()
+```
+
+## Mean, Median, Quantiles
+Notes:
+Across both cases median > mean, indicating a left skewed distribution of correlation. This can be thought of as "Most of the time the correlation is around 0.65 but sometimes drops significantly" put on the edge though. Not surprisingly the 5y distribution seems to have less fat tails due to the larger amount of data(aggregation)
+```{r}
+summary_stats <- rho_df %>%
+  group_by(window) %>%
+  summarise(
+    mean   = mean(rho, na.rm = TRUE),
+    median = median(rho, na.rm = TRUE),
+    p5     = quantile(rho, 0.05, na.rm = TRUE),
+    p95    = quantile(rho, 0.95, na.rm = TRUE)
+  )
+
+summary_stats
+```
+
+# Task 2
+
+## Filter Sample
+```{r}
+R_xts_filt <- R_xts["1950-01-01/"] / 100
+head(R_xts_filt)
+```
+## Equal-weight Returns
+```{r}
+w <- rep(1 / ncol(R_xts_filt), ncol(R_xts_filt))
+R_ptf <- xts(as.matrix(R_xts_filt) %*% w, order.by = index(R_xts_filt))
+
+cum_log_ret <- log(cumprod(1 + R_ptf))
+
+cum_log_ret_df <- data.frame(
+  Date = index(cum_log_ret),
+  value = coredata(cum_log_ret)
+)
+
+ggplot(cum_log_ret_df, aes(x = Date, y = value)) +
+  geom_line(linewidth = 0.5) +
+  labs(title = "Cumulative Log Return (Equal-Weighted Portfolio)") +
+  theme_bw()
+```
+
+## Vol-weighted Returns
+```{r}
+sigma <- apply(R_xts_filt, 2, sd, na.rm = TRUE)
+
+w_inv <- 1 / sigma
+w_inv <- w_inv / sum(w_inv)
+
+R_ptf_inv <- xts(as.matrix(R_xts_filt) %*% w_inv,
+                 order.by = index(R_xts_filt))
+```
+
+## Sharpe-weighted Returns
+```{r}
+R_top3 <- run_momentum(R_xts_filt, ep, 12, top = TRUE)
+```
+
+## Compute Stats
+```{r}
+stats_all <- rbind(
+  Equal  = stats_fn(R_ptf),
+  InvVol = stats_fn(R_ptf_inv),
+  Top3   = stats_fn(R_ptf_top3)
+)
+
+stats_all
+```
+
+# Task 3
+
+## Compute PTF weights and Return
+```{r}
+R_vol <- run_momentum(R_xts_filt, ep, 12, top = TRUE, vol_target = TRUE)
+
+cum_log_ret <- cumsum(log(1 + R_vol))
+```
+
+## Summary
+```{r}
+ggplot(data.frame(Date = index(cum_log_ret),
+                  value = as.numeric(cum_log_ret)),
+       aes(Date, value)) +
+  geom_line() +
+  labs(title = "Vol-Targeted Momentum Strategy",
+       y = "Cumulative Log Return", x = NULL) +
+  theme_bw()
+
+stats = stats_fn(R_vol)
+stats
+```
+
+# Task 4
+
+## Compute Returns
+```{r}
+R_10y <- run_momentum(R_xts_filt, ep, 120, top = TRUE)
+R_10y_rev <- run_momentum(R_xts_filt, ep, 120, top = FALSE)
+
+cum_best  <- cumsum(log(1 + R_best))
+cum_worst <- cumsum(log(1 + R_worst))
+```
+
+## Summary
+```{r}
+R_10y <- rbind(
+  data.frame(Date = index(cum_best),  value = as.numeric(cum_best),  Strategy = "Best 3 (Momentum)"),
+  data.frame(Date = index(cum_worst), value = as.numeric(cum_worst), Strategy = "Worst 3 (Contrarian)")
+)
+
+ggplot(R_10y, aes(Date, value, colour = Strategy)) +
+  geom_line() +
+  theme_bw() +
+  labs(title = "10-Year Momentum vs Contrarian",
+       y = "Cumulative Log Return", x = NULL)
+
+stats_10y <- rbind(
+  Momentum   = stats_fn(R_best),
+  Contrarian = stats_fn(R_worst)
+)
+
+stats_10y
+```
+
+

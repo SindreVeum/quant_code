@@ -1,0 +1,257 @@
+---
+title: "main"
+author: "Sindre Veum"
+date: "2026-04-09"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+```
+
+```{r}
+library(xts)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(patchwork)
+
+sp <- read.csv("data/SP.csv")
+sp$Date  <- as.Date(sp$Date)
+sp$Close <- as.numeric(sp$Close)
+
+sp <- subset(sp, Date >= as.Date("1990-01-01") & Date <= as.Date("2018-12-31"))
+
+sp_close <- xts(sp$Close, order.by = sp$Date)
+
+r <- na.omit(diff(log(sp_close)))
+R <- exp(r) - 1
+```
+
+```{r}
+lambda <- 0.94
+R_vec <- as.numeric(R)
+
+vol_ewma <- numeric(length(R_vec))
+vol_ewma[1] <- sqrt(var(R_vec[1:21], na.rm = TRUE))
+
+for (t in 2:length(R_vec)) {
+  vol_ewma[t] <- sqrt(lambda * vol_ewma[t-1]^2 + (1 - lambda) * R_vec[t-1]^2)
+}
+
+vol_t <- xts(vol_ewma, order.by = index(R))
+R_aligned <- R[index(vol_t)]
+```
+
+```{r}
+mu_hat    <- mean(as.numeric(R), na.rm = TRUE)
+sigma_hat <- sd(as.numeric(R), na.rm = TRUE)
+f_star    <- mu_hat / sigma_hat^2
+
+k_levels <- c(half = 0.5, full = 1, twice = 2)
+f_fixed   <- k_levels * f_star
+f_var     <- lapply(f_fixed, function(f) (f / mean(1 / as.numeric(vol_t), na.rm = TRUE)) / vol_t)
+```
+
+```{r}
+make_series <- function(Rs) {
+  W  <- cumprod(1 + Rs)
+  DD <- W / cummax(W) - 1
+  list(W = W, DD = DD)
+}
+```
+
+```{r}
+series <- list(
+  standard = make_series(R_aligned)
+)
+
+for (k in names(k_levels)) {
+  series[[paste0(k, "_fixed")]] <- make_series(f_fixed[k] * R_aligned)
+  series[[paste0(k, "_var")]]   <- make_series(f_var[[k]] * R_aligned)
+}
+```
+
+
+```{r}
+make_plot_group <- function(level, dates, series) {
+  
+  fixed_name <- paste0(level, "_fixed")
+  var_name   <- paste0(level, "_var")
+  
+  wealth_df <- data.frame(
+    date = dates,
+    standard = as.numeric(series$standard$W),
+    fixed    = as.numeric(series[[fixed_name]]$W),
+    variable = as.numeric(series[[var_name]]$W)
+  ) %>%
+    rename(
+      !!paste(level, "Kelly fixed vol") := fixed,
+      !!paste(level, "Kelly variable vol") := variable
+    ) %>%
+    pivot_longer(-date, names_to = "Strategy", values_to = "Wealth")
+  
+  dd_df <- data.frame(
+    date = dates,
+    standard = as.numeric(series$standard$DD),
+    fixed    = as.numeric(series[[fixed_name]]$DD),
+    variable = as.numeric(series[[var_name]]$DD)
+  ) %>%
+    rename(
+      !!paste(level, "Kelly fixed vol") := fixed,
+      !!paste(level, "Kelly variable vol") := variable
+    ) %>%
+    pivot_longer(-date, names_to = "Strategy", values_to = "Drawdown")
+  
+  p1 <- ggplot(wealth_df, aes(date, Wealth, colour = Strategy, linetype = Strategy)) +
+    geom_line(linewidth = 0.8) +
+    labs(title = paste(tools::toTitleCase(level), "Kelly - wealth"),
+         x = "", y = "Wealth (starting from 1)") +
+    theme_minimal()
+  
+  p2 <- ggplot(dd_df, aes(date, Drawdown, colour = Strategy, linetype = Strategy)) +
+    geom_line(linewidth = 0.8) +
+    geom_hline(yintercept = 0, linetype = "dashed", colour = "grey50") +
+    labs(title = paste(tools::toTitleCase(level), "Kelly - drawdowns"),
+         x = "", y = "Drawdown") +
+    theme_minimal()
+  
+  p1 / p2
+}
+```
+
+```{r}
+plot_half  <- make_plot_group("half",  index(R_aligned), series)
+plot_full  <- make_plot_group("full",  index(R_aligned), series)
+plot_twice <- make_plot_group("twice", index(R_aligned), series)
+
+plot_half
+plot_full
+plot_twice
+```
+# PTF3
+```{r}
+ptf <- read_xlsx("data/Portfolio1.xlsx", skip = 1)
+ptf$Date <- as.Date(as.yearmon(as.character(ptf$YYYYMM), format = "%Y%m"))
+
+prices_xts <- xts(
+  ptf[, c("Government bonds", "REIT (commercial real estate)", "SP500")],
+  order.by = ptf$Date
+)
+
+r_assets <- na.omit(diff(log(prices_xts)))
+R_assets <- exp(r_assets) - 1
+```
+
+```{r}
+m_hat <- colMeans(R_assets, na.rm = TRUE)
+V_hat <- cov(R_assets, use = "complete.obs")
+
+f_star <- solve(V_hat, m_hat)
+```
+
+```{r}
+k_levels <- c(half = 0.5, full = 1, twice = 2)
+f_fixed <- lapply(k_levels, function(a) a * f_star)
+```
+
+```{r}
+lambda <- 0.94
+
+R_mat <- coredata(R_assets)
+dates <- index(R_assets)
+
+Tn <- nrow(R_mat)
+N  <- ncol(R_mat)
+
+# initialise with sample covariance from early window
+S <- cov(R_mat[1:21, ], use = "complete.obs")
+
+V_list <- vector("list", Tn)
+V_list[[1]] <- S
+
+for (t in 2:Tn) {
+  x <- matrix(R_mat[t - 1, ], ncol = 1)
+  S <- lambda * S + (1 - lambda) * (x %*% t(x))
+  V_list[[t]] <- S
+}
+```
+
+```{r}
+f_var <- lapply(k_levels, function(a) {
+  lapply(V_list, function(Vt) a * solve(Vt, m_hat))
+})
+names(f_var) <- names(k_levels)
+```
+
+```{r}
+portfolio_return_fixed <- function(R_assets, w) {
+  xts(as.matrix(R_assets) %*% w, order.by = index(R_assets))
+}
+
+portfolio_return_var <- function(R_assets, w_list) {
+  R_mat <- coredata(R_assets)
+  out <- numeric(nrow(R_mat))
+  
+  for (t in 1:nrow(R_mat)) {
+    out[t] <- sum(w_list[[t]] * R_mat[t, ])
+  }
+  
+  xts(out, order.by = index(R_assets))
+}
+```
+
+```{r}
+w_standard <- f_star / sum(f_star)
+R_standard <- portfolio_return_fixed(R_assets, w_standard)
+```
+
+```{r}
+R_fixed <- lapply(f_fixed, function(w) portfolio_return_fixed(R_assets, w))
+R_var   <- lapply(names(f_var), function(k) portfolio_return_var(R_assets, f_var[[k]]))
+names(R_var) <- names(f_var)
+```
+
+```{r}
+make_series <- function(Rs) {
+  W  <- cumprod(1 + Rs)
+  DD <- W / cummax(W) - 1
+  list(W = W, DD = DD)
+}
+
+series <- list(
+  standard = make_series(R_standard)
+)
+
+for (k in names(k_levels)) {
+  series[[paste0(k, "_fixed")]] <- make_series(R_fixed[[k]])
+  series[[paste0(k, "_var")]]   <- make_series(R_var[[k]])
+}
+```
+
+```{r}
+plot_half  <- make_plot_group("half",  index(R_assets), series)
+plot_full  <- make_plot_group("full",  index(R_assets), series)
+plot_twice <- make_plot_group("twice", index(R_assets), series)
+
+plot_half
+plot_full
+plot_twice
+```
+
+
+
+```{r}
+sum(is.na(ptf$Date))
+head(ptf$Date, 20)
+tail(ptf$Date, 20)
+length(unique(ptf$Date))
+nrow(ptf)
+```
+
+
+
+
+
+
+
